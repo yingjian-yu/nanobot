@@ -109,7 +109,8 @@ class BaseChannel(ABC):
                 f"Add them to allowFrom list in config to grant access."
             )
             return
-        
+
+        logger.info(f"Publishing message to bus: {content[:50]}...")
         msg = InboundMessage(
             channel=self.name,
             sender_id=str(sender_id),
@@ -118,8 +119,9 @@ class BaseChannel(ABC):
             media=media or [],
             metadata=metadata or {}
         )
-        
+
         await self.bus.publish_inbound(msg)
+        logger.info(f"Message published to bus successfully")
     
     @property
     def is_running(self) -> bool:

@@ -158,9 +158,12 @@ class AgentDefaults(BaseModel):
     """Default agent configuration."""
     workspace: str = "~/.nanobot/workspace"
     model: str = "anthropic/claude-opus-4-5"
+    fallback_models: list[str] = Field(default_factory=list, alias="fallbackModels")
     max_tokens: int = 8192
     temperature: float = 0.7
     max_tool_iterations: int = 20
+    memory_window: int = 50  # Number of recent messages to keep in context
+    system_prompt: str = Field(default="", alias="systemPrompt")  # Custom system prompt
 
 
 class AgentsConfig(BaseModel):
@@ -189,6 +192,8 @@ class ProvidersConfig(BaseModel):
     moonshot: ProviderConfig = Field(default_factory=ProviderConfig)
     minimax: ProviderConfig = Field(default_factory=ProviderConfig)
     aihubmix: ProviderConfig = Field(default_factory=ProviderConfig)  # AiHubMix API gateway
+    idealab: ProviderConfig = Field(default_factory=ProviderConfig)  # Alibaba Idealab gateway
+    antchat: ProviderConfig = Field(default_factory=ProviderConfig)  # Alipay Antchat gateway
 
 
 class GatewayConfig(BaseModel):
@@ -199,7 +204,9 @@ class GatewayConfig(BaseModel):
 
 class WebSearchConfig(BaseModel):
     """Web search tool configuration."""
+    provider: str = "brave"  # "brave" or "tavily"
     api_key: str = ""  # Brave Search API key
+    tavily_api_key: str = ""  # Tavily Search API key
     max_results: int = 5
 
 
@@ -213,10 +220,29 @@ class ExecToolConfig(BaseModel):
     timeout: int = 60
 
 
+class MCPServerConfigSchema(BaseModel):
+    """Configuration for a single MCP server."""
+    name: str = ""  # Server identifier
+    type: str = "STDIO"  # Server type: STDIO or STREAMABLE_HTTP
+    command: str = ""  # Command to start the MCP server (for STDIO)
+    url: str = ""  # URL for STREAMABLE_HTTP
+    args: list[str] = Field(default_factory=list)  # Command arguments
+    env: dict[str, str] = Field(default_factory=dict)  # Environment variables
+    iamToken: str | None = None  # IAM Token for authentication
+    headers: dict[str, str] | None = None  # HTTP headers for STREAMABLE_HTTP
+
+
+class MCPConfig(BaseModel):
+    """MCP (Model Context Protocol) configuration."""
+    enabled: bool = False  # Enable MCP support
+    servers: list[MCPServerConfigSchema] = Field(default_factory=list)  # List of MCP servers to connect to
+
+
 class ToolsConfig(BaseModel):
     """Tools configuration."""
     web: WebToolsConfig = Field(default_factory=WebToolsConfig)
     exec: ExecToolConfig = Field(default_factory=ExecToolConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)  # MCP configuration
     restrict_to_workspace: bool = False  # If true, restrict all tool access to workspace directory
 
 

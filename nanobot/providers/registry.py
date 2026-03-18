@@ -65,6 +65,42 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
     # === Gateways (detected by api_key / api_base, not model name) =========
     # Gateways can route any model, so they win in fallback.
 
+    # Antchat: Alipay internal gateway, OpenAI-compatible interface.
+    ProviderSpec(
+        name="antchat",
+        keywords=("antchat",),
+        env_key="OPENAI_API_KEY",
+        display_name="Antchat",
+        litellm_prefix="openai",
+        skip_prefixes=("openai/",),
+        env_extras=(),
+        is_gateway=True,
+        is_local=False,
+        detect_by_key_prefix="",
+        detect_by_base_keyword="antchat",
+        default_api_base="https://antchat.alipay.com/v1",
+        strip_model_prefix=True,
+        model_overrides=(),
+    ),
+
+    # Idealab: Alibaba internal gateway, OpenAI-compatible interface.
+    ProviderSpec(
+        name="idealab",
+        keywords=("idealab",),
+        env_key="OPENAI_API_KEY",
+        display_name="Idealab",
+        litellm_prefix="openai",
+        skip_prefixes=("openai/",),
+        env_extras=(),
+        is_gateway=True,
+        is_local=False,
+        detect_by_key_prefix="",
+        detect_by_base_keyword="idealab",
+        default_api_base="https://idealab.alibaba-inc.com/api/openai/v1",
+        strip_model_prefix=True,
+        model_overrides=(),
+    ),
+
     # OpenRouter: global gateway, keys start with "sk-or-"
     ProviderSpec(
         name="openrouter",

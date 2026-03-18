@@ -44,7 +44,7 @@ def _validate_url(url: str) -> tuple[bool, str]:
 
 
 class WebSearchTool(Tool):
-    """Search the web using Brave Search API."""
+    """Search the web using Brave Search API or Tavily API."""
     
     name = "web_search"
     description = "Search the web. Returns titles, URLs, and snippets."
@@ -57,11 +57,55 @@ class WebSearchTool(Tool):
         "required": ["query"]
     }
     
-    def __init__(self, api_key: str | None = None, max_results: int = 5):
+    def __init__(self, api_key: str | None = None, max_results: int = 5, 
+                 provider: str = "brave", tavily_api_key: str | None = None):
+        self.provider = provider
         self.api_key = api_key or os.environ.get("BRAVE_API_KEY", "")
+        self.tavily_api_key = tavily_api_key or os.environ.get("TAVILY_API_KEY", "")
         self.max_results = max_results
     
     async def execute(self, query: str, count: int | None = None, **kwargs: Any) -> str:
+        if self.provider == "tavily":
+            return await self._search_tavily(query, count)
+        else:
+            return await self._search_brave(query, count)
+    
+    async def _search_tavily(self, query: str, count: int | None = None) -> str:
+        """Search using Tavily API."""
+        if not self.tavily_api_key:
+            return "Error: TAVILY_API_KEY not configured"
+        
+        try:
+            n = min(max(count or self.max_results, 1), 10)
+            async with httpx.AsyncClient() as client:
+                r = await client.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "api_key": self.tavily_api_key,
+                        "query": query,
+                        "max_results": n,
+                        "include_answer": False
+                    },
+                    headers={"Content-Type": "application/json"},
+                    timeout=15.0
+                )
+                r.raise_for_status()
+            
+            results = r.json().get("results", [])
+            if not results:
+                return f"No results for: {query}"
+            
+            lines = [f"Results for: {query}\n"]
+            for i, item in enumerate(results[:n], 1):
+                lines.append(f"{i}. {item.get('title', '')}\n   {item.get('url', '')}")
+                if content := item.get("content"):
+                    lines.append(f"   {content[:200]}...")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"Error: {e}"
+    
+    async def _search_brave(self, query: str, count: int | None = None) -> str:
+        """Search using Brave Search API."""
         if not self.api_key:
             return "Error: BRAVE_API_KEY not configured"
         

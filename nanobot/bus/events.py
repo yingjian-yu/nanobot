@@ -1,3 +1,4 @@
+from __future__ import annotations
 """Event types for the message bus."""
 
 from dataclasses import dataclass, field
@@ -33,5 +34,4 @@ class OutboundMessage:
     reply_to: str | None = None
     media: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
-
-
+    at_user_ids: list[str] = field(default_factory=list)  # 用于艾特指定用户

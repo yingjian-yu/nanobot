@@ -52,6 +52,11 @@ class MessageTool(Tool):
                 "chat_id": {
                     "type": "string",
                     "description": "Optional: target chat/user ID"
+                },
+                "at_user_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional: list of user IDs to @mention (钉钉艾特用户ID列表)"
                 }
             },
             "required": ["content"]
@@ -62,6 +67,7 @@ class MessageTool(Tool):
         content: str, 
         channel: str | None = None, 
         chat_id: str | None = None,
+        at_user_ids: list[str] | None = None,
         **kwargs: Any
     ) -> str:
         channel = channel or self._default_channel
@@ -76,11 +82,13 @@ class MessageTool(Tool):
         msg = OutboundMessage(
             channel=channel,
             chat_id=chat_id,
-            content=content
+            content=content,
+            at_user_ids=at_user_ids or []
         )
         
         try:
             await self._send_callback(msg)
-            return f"Message sent to {channel}:{chat_id}"
+            at_info = f" (艾特: {at_user_ids})" if at_user_ids else ""
+            return f"Message sent to {channel}:{chat_id}{at_info}"
         except Exception as e:
             return f"Error sending message: {str(e)}"

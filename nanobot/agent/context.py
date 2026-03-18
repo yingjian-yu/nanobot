@@ -20,8 +20,12 @@ class ContextBuilder:
     
     BOOTSTRAP_FILES = ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"]
     
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, model: str | None = None,
+                 system_prompt: str = "", memory_window: int = 0):
         self.workspace = workspace
+        self.model = model
+        self.system_prompt = system_prompt      # Extra prompt appended from config
+        self.memory_window = memory_window      # Max history messages (0 = unlimited)
         self.memory = MemoryStore(workspace)
         self.skills = SkillsLoader(workspace)
     
@@ -49,6 +53,10 @@ class ContextBuilder:
         memory = self.memory.get_memory_context()
         if memory:
             parts.append(f"# Memory\n\n{memory}")
+
+        # Extra system prompt from config
+        if self.system_prompt:
+            parts.append(f"# Instructions\n\n{self.system_prompt}")
         
         # Skills - progressive loading
         # 1. Always-loaded skills: include full content
@@ -77,6 +85,7 @@ Skills with available="false" need dependencies installed first - you can try in
         workspace_path = str(self.workspace.expanduser().resolve())
         system = platform.system()
         runtime = f"{'macOS' if system == 'Darwin' else system} {platform.machine()}, Python {platform.python_version()}"
+        model_info = f"\n\n## Model\n{self.model}" if self.model else ""
         
         return f"""# nanobot 🐈
 
@@ -91,7 +100,7 @@ You are nanobot, a helpful AI assistant. You have access to tools that allow you
 {now}
 
 ## Runtime
-{runtime}
+{runtime}{model_info}
 
 ## Workspace
 Your workspace is at: {workspace_path}
@@ -126,6 +135,9 @@ When remembering something, write to {workspace_path}/memory/MEMORY.md"""
         media: list[str] | None = None,
         channel: str | None = None,
         chat_id: str | None = None,
+        sender_id: str | None = None,
+        group_members_info: str | None = None,
+        chat_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Build the complete message list for an LLM call.
@@ -137,6 +149,8 @@ When remembering something, write to {workspace_path}/memory/MEMORY.md"""
             media: Optional list of local file paths for images/media.
             channel: Current channel (telegram, feishu, etc.).
             chat_id: Current chat/user ID.
+            sender_id: The sender's ID (who sent the message).
+            chat_type: Type of chat ("Group Chat" or "Private Chat").
 
         Returns:
             List of messages including system prompt.
@@ -146,11 +160,23 @@ When remembering something, write to {workspace_path}/memory/MEMORY.md"""
         # System prompt
         system_prompt = self.build_system_prompt(skill_names)
         if channel and chat_id:
-            system_prompt += f"\n\n## Current Session\nChannel: {channel}\nChat ID: {chat_id}"
+            session_info = f"\n\n## Current Session\nChannel: {channel}\nChat ID: {chat_id}"
+            if chat_type:
+                session_info += f"\nChat Type: {chat_type}"
+            if sender_id:
+                session_info += f"\nSender ID: {sender_id}"
+            system_prompt += session_info
+        if group_members_info:
+            system_prompt += group_members_info
+
+        # Debug: print session info
+        from loguru import logger
+        logger.info(f"[DEBUG] Chat Type: {chat_type}, Channel: {channel}, Chat ID: {chat_id}, Sender: {sender_id}")
         messages.append({"role": "system", "content": system_prompt})
 
-        # History
-        messages.extend(history)
+        # History (limited by memory_window if set)
+        trimmed = history[-self.memory_window:] if self.memory_window > 0 else history
+        messages.extend(trimmed)
 
         # Current message (with optional image attachments)
         user_content = self._build_user_content(current_message, media)

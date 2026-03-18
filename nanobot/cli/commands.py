@@ -279,6 +279,7 @@ def _make_provider(config):
         default_model=model,
         extra_headers=p.extra_headers if p else None,
         provider_name=config.get_provider_name(),
+        fallback_models=config.agents.defaults.fallback_models,
     )
 
 
@@ -317,7 +318,13 @@ def gateway(
     cron_store_path = get_data_dir() / "cron" / "jobs.json"
     cron = CronService(cron_store_path)
     
-    # Create agent with cron service
+    # Get MCP config
+    mcp_config = getattr(config.tools, 'mcp', None) if hasattr(config, 'tools') else None
+
+    # Create channel manager first (needed for agent)
+    channels = ChannelManager(config, bus, session_manager=session_manager)
+
+    # Create agent with cron service and channel manager
     agent = AgentLoop(
         bus=bus,
         provider=provider,
@@ -329,6 +336,12 @@ def gateway(
         cron_service=cron,
         restrict_to_workspace=config.tools.restrict_to_workspace,
         session_manager=session_manager,
+        search_provider=config.tools.web.search.provider,
+        tavily_api_key=config.tools.web.search.tavily_api_key or None,
+        mcp_config=mcp_config,
+        channel_manager=channels,
+        memory_window=config.agents.defaults.memory_window,
+        system_prompt=config.agents.defaults.system_prompt,
     )
     
     # Set cron callback (needs agent)
@@ -359,11 +372,10 @@ def gateway(
         workspace=config.workspace_path,
         on_heartbeat=on_heartbeat,
         interval_s=30 * 60,  # 30 minutes
-        enabled=True
+        enabled=False
     )
-    
-    # Create channel manager
-    channels = ChannelManager(config, bus, session_manager=session_manager)
+
+    # Note: channels already created above before agent
     
     if channels.enabled_channels:
         console.print(f"[green]✓[/green] Channels enabled: {', '.join(channels.enabled_channels)}")
@@ -389,6 +401,7 @@ def gateway(
             heartbeat.stop()
             cron.stop()
             agent.stop()
+            await agent.close()
             await channels.stop_all()
     
     asyncio.run(run())
@@ -415,7 +428,7 @@ def agent(
     from loguru import logger
     
     config = load_config()
-    
+
     bus = MessageBus()
     provider = _make_provider(config)
 
@@ -423,7 +436,10 @@ def agent(
         logger.enable("nanobot")
     else:
         logger.disable("nanobot")
-    
+
+    # Get MCP config
+    mcp_config = getattr(config.tools, 'mcp', None) if hasattr(config, 'tools') else None
+
     agent_loop = AgentLoop(
         bus=bus,
         provider=provider,
@@ -431,6 +447,9 @@ def agent(
         brave_api_key=config.tools.web.search.api_key or None,
         exec_config=config.tools.exec,
         restrict_to_workspace=config.tools.restrict_to_workspace,
+        search_provider=config.tools.web.search.provider,
+        tavily_api_key=config.tools.web.search.tavily_api_key or None,
+        mcp_config=mcp_config,
     )
     
     # Show spinner when logs are off (no output to miss); skip when logs are on
