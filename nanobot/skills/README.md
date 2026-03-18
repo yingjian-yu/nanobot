@@ -21,5 +21,6 @@ The skill format and metadata structure follow OpenClaw's conventions to maintai
 | `weather` | Get weather info using wttr.in and Open-Meteo |
 | `summarize` | Summarize URLs, files, and YouTube videos |
 | `tmux` | Remote-control tmux sessions |
+| `clawhub` | Search and install skills from ClawHub registry |
 | `skill-creator` | Create new skills |
 | `yuque` | 全面的语雀文档操作工具集，支持读取、搜索、创建、更新和管理语雀文档及知识库 |

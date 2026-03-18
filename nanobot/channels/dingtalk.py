@@ -2,25 +2,30 @@
 
 import asyncio
 import json
+import mimetypes
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
-from loguru import logger
 import httpx
+from loguru import logger
+from pydantic import Field
 
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
-from nanobot.config.schema import DingTalkConfig
+from nanobot.config.schema import Base
 
 try:
     from dingtalk_stream import (
-        DingTalkStreamClient,
-        Credential,
-        ChatbotHandler,
-        CallbackMessage,
         AckMessage,
+        CallbackMessage,
+        ChatbotHandler,
+        Credential,
+        DingTalkStreamClient,
         EventHandler,
         EventMessage,
     )
@@ -85,12 +90,58 @@ class NanobotDingTalkHandler(ChatbotHandler):
             content = ""
             if chatbot_msg.text:
                 content = chatbot_msg.text.content.strip()
+            elif chatbot_msg.extensions.get("content", {}).get("recognition"):
+                content = chatbot_msg.extensions["content"]["recognition"].strip()
             if not content:
                 content = message.data.get("text", {}).get("content", "").strip()
 
+            # Handle file/image messages
+            file_paths = []
+            if chatbot_msg.message_type == "picture" and chatbot_msg.image_content:
+                download_code = chatbot_msg.image_content.download_code
+                if download_code:
+                    sender_uid = chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
+                    fp = await self.channel._download_dingtalk_file(download_code, "image.jpg", sender_uid)
+                    if fp:
+                        file_paths.append(fp)
+                        content = content or "[Image]"
+
+            elif chatbot_msg.message_type == "file":
+                download_code = message.data.get("content", {}).get("downloadCode") or message.data.get("downloadCode")
+                fname = message.data.get("content", {}).get("fileName") or message.data.get("fileName") or "file"
+                if download_code:
+                    sender_uid = chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
+                    fp = await self.channel._download_dingtalk_file(download_code, fname, sender_uid)
+                    if fp:
+                        file_paths.append(fp)
+                        content = content or "[File]"
+
+            elif chatbot_msg.message_type == "richText" and chatbot_msg.rich_text_content:
+                rich_list = chatbot_msg.rich_text_content.rich_text_list or []
+                for item in rich_list:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "text":
+                        t = item.get("text", "").strip()
+                        if t:
+                            content = (content + " " + t).strip() if content else t
+                    elif item.get("downloadCode"):
+                        dc = item["downloadCode"]
+                        fname = item.get("fileName") or "file"
+                        sender_uid = chatbot_msg.sender_staff_id or chatbot_msg.sender_id or "unknown"
+                        fp = await self.channel._download_dingtalk_file(dc, fname, sender_uid)
+                        if fp:
+                            file_paths.append(fp)
+                            content = content or "[File]"
+
+            if file_paths:
+                file_list = "\n".join("- " + p for p in file_paths)
+                content = content + "\n\nReceived files:\n" + file_list
+
             if not content:
                 logger.warning(
-                    f"Received empty or unsupported message type: {chatbot_msg.message_type}"
+                    "Received empty or unsupported message type: {}",
+                    chatbot_msg.message_type,
                 )
                 return AckMessage.STATUS_OK, "OK"
 
@@ -101,13 +152,19 @@ class NanobotDingTalkHandler(ChatbotHandler):
             conversation_type = getattr(chatbot_msg, 'conversation_type', None) or message.data.get("conversationType")
             is_group = conversation_type == "2"
 
-            logger.info(f"Received DingTalk message from {sender_name} ({sender_id}) in conversation {conversation_id} (type={conversation_type}, is_group={is_group}): {content}")
+            logger.info("Received DingTalk message from {} ({}) in conversation {} (type={}, is_group={}): {}", sender_name, sender_id, conversation_id, conversation_type, is_group, content)
 
             # Forward to Nanobot via _on_message (non-blocking).
             # Store reference to prevent GC before task completes.
             # Pass conversation_id and is_group to support group chat replies
             task = asyncio.create_task(
-                self.channel._on_message(content, sender_id, sender_name, conversation_id, is_group)
+                self.channel._on_message(
+                    content,
+                    sender_id,
+                    sender_name,
+                    conversation_type,
+                    conversation_id,
+                )
             )
             self.channel._background_tasks.add(task)
             task.add_done_callback(self.channel._background_tasks.discard)
@@ -115,7 +172,7 @@ class NanobotDingTalkHandler(ChatbotHandler):
             return AckMessage.STATUS_OK, "OK"
 
         except Exception as e:
-            logger.error(f"Error processing DingTalk message: {e}")
+            logger.error("Error processing DingTalk message: {}", e)
             # Return OK to avoid retry loop from DingTalk server
             return AckMessage.STATUS_OK, "Error"
 
@@ -136,7 +193,7 @@ class NanobotEventHandler(EventHandler):
             event_type = message.headers.get("eventType", "")
             event_data = message.data
 
-            logger.info(f"Received DingTalk event: {event_type}, data: {json.dumps(event_data, ensure_ascii=False)}")
+            logger.info(f"Received DingTalk event: {event_type},  {json.dumps(event_data, ensure_ascii=False)}")
 
             # Handle member join group event
             if event_type == "chat_add_member":
@@ -205,6 +262,15 @@ class NanobotEventHandler(EventHandler):
             logger.error(f"Error handling member leave event: {e}")
 
 
+class DingTalkConfig(Base):
+    """DingTalk channel configuration using Stream mode."""
+
+    enabled: bool = False
+    client_id: str = ""
+    client_secret: str = ""
+    allow_from: list[str] = Field(default_factory=list)
+
+
 class DingTalkChannel(BaseChannel):
     """
     DingTalk channel using Stream Mode.
@@ -212,12 +278,23 @@ class DingTalkChannel(BaseChannel):
     Uses WebSocket to receive events via `dingtalk-stream` SDK.
     Uses direct HTTP API to send messages (SDK is mainly for receiving).
 
-    Supports both private (1:1) chat and group chat replies.
+    Supports both private (1:1) and group chats.
+    Group chat_id is stored with a "group:" prefix to route replies back.
     """
 
     name = "dingtalk"
+    display_name = "DingTalk"
+    _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+    _AUDIO_EXTS = {".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac"}
+    _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 
-    def __init__(self, config: DingTalkConfig, bus: MessageBus):
+    @classmethod
+    def default_config(cls) -> dict[str, Any]:
+        return DingTalkConfig().model_dump(by_alias=True)
+
+    def __init__(self, config: Any, bus: MessageBus):
+        if isinstance(config, dict):
+            config = DingTalkConfig.model_validate(config)
         super().__init__(config, bus)
         self.config: DingTalkConfig = config
         self._client: Any = None
@@ -343,6 +420,214 @@ class DingTalkChannel(BaseChannel):
             logger.error(f"Failed to get DingTalk access token: {type(e).__name__}: {e}")
             return None
 
+    @staticmethod
+    def _is_http_url(value: str) -> bool:
+        return urlparse(value).scheme in ("http", "https")
+
+    def _guess_upload_type(self, media_ref: str) -> str:
+        ext = Path(urlparse(media_ref).path).suffix.lower()
+        if ext in self._IMAGE_EXTS: return "image"
+        if ext in self._AUDIO_EXTS: return "voice"
+        if ext in self._VIDEO_EXTS: return "video"
+        return "file"
+
+    def _guess_filename(self, media_ref: str, upload_type: str) -> str:
+        name = os.path.basename(urlparse(media_ref).path)
+        return name or {"image": "image.jpg", "voice": "audio.amr", "video": "video.mp4"}.get(upload_type, "file.bin")
+
+    async def _read_media_bytes(
+        self,
+        media_ref: str,
+    ) -> tuple[bytes | None, str | None, str | None]:
+        if not media_ref:
+            return None, None, None
+
+        if self._is_http_url(media_ref):
+            if not self._http:
+                return None, None, None
+            try:
+                resp = await self._http.get(media_ref, follow_redirects=True)
+                if resp.status_code >= 400:
+                    logger.warning(
+                        "DingTalk media download failed status={} ref={}",
+                        resp.status_code,
+                        media_ref,
+                    )
+                    return None, None, None
+                content_type = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                filename = self._guess_filename(media_ref, self._guess_upload_type(media_ref))
+                return resp.content, filename, content_type or None
+            except Exception as e:
+                logger.error("DingTalk media download error ref={} err={}", media_ref, e)
+                return None, None, None
+
+        try:
+            if media_ref.startswith("file://"):
+                parsed = urlparse(media_ref)
+                local_path = Path(unquote(parsed.path))
+            else:
+                local_path = Path(os.path.expanduser(media_ref))
+            if not local_path.is_file():
+                logger.warning("DingTalk media file not found: {}", local_path)
+                return None, None, None
+            data = await asyncio.to_thread(local_path.read_bytes)
+            content_type = mimetypes.guess_type(local_path.name)[0]
+            return data, local_path.name, content_type
+        except Exception as e:
+            logger.error("DingTalk media read error ref={} err={}", media_ref, e)
+            return None, None, None
+
+    async def _upload_media(
+        self,
+        token: str,
+        data: bytes,
+        media_type: str,
+        filename: str,
+        content_type: str | None,
+    ) -> str | None:
+        if not self._http:
+            return None
+        url = f"https://oapi.dingtalk.com/media/upload?access_token={token}&type={media_type}"
+        mime = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        files = {"media": (filename, data, mime)}
+
+        try:
+            resp = await self._http.post(url, files=files)
+            text = resp.text
+            result = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+            if resp.status_code >= 400:
+                logger.error("DingTalk media upload failed status={} type={} body={}", resp.status_code, media_type, text[:500])
+                return None
+            errcode = result.get("errcode", 0)
+            if errcode != 0:
+                logger.error("DingTalk media upload api error type={} errcode={} body={}", media_type, errcode, text[:500])
+                return None
+            sub = result.get("result") or {}
+            media_id = result.get("media_id") or result.get("mediaId") or sub.get("media_id") or sub.get("mediaId")
+            if not media_id:
+                logger.error("DingTalk media upload missing media_id body={}", text[:500])
+                return None
+            return str(media_id)
+        except Exception as e:
+            logger.error("DingTalk media upload error type={} err={}", media_type, e)
+            return None
+
+    async def _send_batch_message(
+        self,
+        token: str,
+        chat_id: str,
+        msg_key: str,
+        msg_param: dict[str, Any],
+    ) -> bool:
+        if not self._http:
+            logger.warning("DingTalk HTTP client not initialized, cannot send")
+            return False
+
+        headers = {"x-acs-dingtalk-access-token": token}
+        if chat_id.startswith("group:"):
+            # Group chat
+            url = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+            payload = {
+                "robotCode": self.config.client_id,
+                "openConversationId": chat_id[6:],  # Remove "group:" prefix,
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
+        else:
+            # Private chat
+            url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+            payload = {
+                "robotCode": self.config.client_id,
+                "userIds": [chat_id],
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
+
+        try:
+            resp = await self._http.post(url, json=payload, headers=headers)
+            body = resp.text
+            if resp.status_code != 200:
+                logger.error("DingTalk send failed msgKey={} status={} body={}", msg_key, resp.status_code, body[:500])
+                return False
+            try: result = resp.json()
+            except Exception: result = {}
+            errcode = result.get("errcode")
+            if errcode not in (None, 0):
+                logger.error("DingTalk send api error msgKey={} errcode={} body={}", msg_key, errcode, body[:500])
+                return False
+            logger.debug("DingTalk message sent to {} with msgKey={}", chat_id, msg_key)
+            return True
+        except Exception as e:
+            logger.error("Error sending DingTalk message msgKey={} err={}", msg_key, e)
+            return False
+
+    async def _send_markdown_text(self, token: str, chat_id: str, content: str) -> bool:
+        return await self._send_batch_message(
+            token,
+            chat_id,
+            "sampleMarkdown",
+            {"text": content, "title": "Nanobot Reply"},
+        )
+
+    async def _send_media_ref(self, token: str, chat_id: str, media_ref: str) -> bool:
+        media_ref = (media_ref or "").strip()
+        if not media_ref:
+            return True
+
+        upload_type = self._guess_upload_type(media_ref)
+        if upload_type == "image" and self._is_http_url(media_ref):
+            ok = await self._send_batch_message(
+                token,
+                chat_id,
+                "sampleImageMsg",
+                {"photoURL": media_ref},
+            )
+            if ok:
+                return True
+            logger.warning("DingTalk image url send failed, trying upload fallback: {}", media_ref)
+
+        data, filename, content_type = await self._read_media_bytes(media_ref)
+        if not data:
+            logger.error("DingTalk media read failed: {}", media_ref)
+            return False
+
+        filename = filename or self._guess_filename(media_ref, upload_type)
+        file_type = Path(filename).suffix.lower().lstrip(".")
+        if not file_type:
+            guessed = mimetypes.guess_extension(content_type or "")
+            file_type = (guessed or ".bin").lstrip(".")
+        if file_type == "jpeg":
+            file_type = "jpg"
+
+        media_id = await self._upload_media(
+            token=token,
+            data=data,
+            media_type=upload_type,
+            filename=filename,
+            content_type=content_type,
+        )
+        if not media_id:
+            return False
+
+        if upload_type == "image":
+            # Verified in production: sampleImageMsg accepts media_id in photoURL.
+            ok = await self._send_batch_message(
+                token,
+                chat_id,
+                "sampleImageMsg",
+                {"photoURL": media_id},
+            )
+            if ok:
+                return True
+            logger.warning("DingTalk image media_id send failed, falling back to file: {}", media_ref)
+
+        return await self._send_batch_message(
+            token,
+            chat_id,
+            "sampleFile",
+            {"mediaId": media_id, "fileName": filename, "fileType": file_type},
+        )
+
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through DingTalk.
 
@@ -352,73 +637,30 @@ class DingTalkChannel(BaseChannel):
         if not token:
             return
 
-        if not self._http:
-            logger.warning("DingTalk HTTP client not initialized, cannot send")
-            return
+        if msg.content and msg.content.strip():
+            await self._send_markdown_text(token, msg.chat_id, msg.content.strip())
 
-        headers = {"x-acs-dingtalk-access-token": token}
+        for media_ref in msg.media or []:
+            ok = await self._send_media_ref(token, msg.chat_id, media_ref)
+            if ok:
+                continue
+            logger.error("DingTalk media send failed for {}", media_ref)
+            # Send visible fallback so failures are observable by the user.
+            filename = self._guess_filename(media_ref, self._guess_upload_type(media_ref))
+            await self._send_markdown_text(
+                token,
+                msg.chat_id,
+                f"[Attachment send failed: {filename}]",
+            )
 
-        # Check if this is a group chat reply using is_group flag
-        conversation_id = msg.metadata.get("conversation_id") if msg.metadata else None
-        is_group = msg.metadata.get("is_group", False) if msg.metadata else False
-
-        if is_group and conversation_id:
-            # Group chat reply - use robot/groupMessages/send API
-            # https://open.dingtalk.com/document/orgapp/the-robot-sends-a-group-message
-            url = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
-
-            # 构建消息参数，支持艾特
-            msg_param = {
-                "title": "message",
-                "text": markdown_to_text(msg.content) or "message",
-                "markdown": msg.content,
-            }
-            
-            # 添加艾特用户
-            if msg.at_user_ids:
-                msg_param["atUserIds"] = msg.at_user_ids
-            
-            data = {
-                "robotCode": self.config.client_id,
-                "openConversationId": conversation_id,
-                "msgKey": "sampleMarkdown",
-                "msgParam": json.dumps(msg_param),
-            }
-
-            try:
-                resp = await self._http.post(url, json=data, headers=headers)
-                if resp.status_code != 200:
-                    logger.error(f"DingTalk group message send failed: {resp.text}")
-                else:
-                    logger.debug(f"DingTalk group message sent to conversation {conversation_id}")
-            except Exception as e:
-                logger.error(f"Error sending DingTalk group message: {e}")
-        else:
-            # Private chat reply - use oToMessages/batchSend API
-            # https://open.dingtalk.com/document/orgapp/robot-batch-send-messages
-            url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
-
-            data = {
-                "robotCode": self.config.client_id,
-                "userIds": [msg.chat_id],  # chat_id is the user's staffId
-                "msgKey": "sampleMarkdown",
-                "msgParam": json.dumps({
-                    "title": "message",
-                    "text": markdown_to_text(msg.content) or "message",
-                    "markdown": msg.content,
-                }),
-            }
-
-            try:
-                resp = await self._http.post(url, json=data, headers=headers)
-                if resp.status_code != 200:
-                    logger.error(f"DingTalk private message send failed: {resp.text}")
-                else:
-                    logger.debug(f"DingTalk private message sent to {msg.chat_id}")
-            except Exception as e:
-                logger.error(f"Error sending DingTalk private message: {e}")
-
-    async def _on_message(self, content: str, sender_id: str, sender_name: str, conversation_id: str = None, is_group: bool = False) -> None:
+    async def _on_message(
+        self,
+        content: str,
+        sender_id: str,
+        sender_name: str,
+        conversation_type: str | None = None,
+        conversation_id: str | None = None,
+    ) -> None:
         """Handle incoming message (called by NanobotDingTalkHandler).
 
         Delegates to BaseChannel._handle_message() which enforces allow_from
@@ -432,30 +674,31 @@ class DingTalkChannel(BaseChannel):
             is_group: Whether this is a group chat message
         """
         try:
-            logger.info(f"DingTalk inbound: {content} from {sender_name} (conv: {conversation_id}, is_group: {is_group})")
+            logger.info("DingTalk inbound: {} from {}", content, sender_name)
+            is_group = conversation_type == "2" and conversation_id
+            chat_id = f"group:{conversation_id}" if is_group else sender_id
             await self._handle_message(
                 sender_id=sender_id,
-                chat_id=sender_id,  # chat_id is used for private chat replies
+                chat_id=chat_id,
                 content=str(content),
                 metadata={
                     "sender_name": sender_name,
                     "platform": "dingtalk",
-                    "conversation_id": conversation_id,  # Store for group chat reply
-                    "is_group": is_group,  # Store group flag
+                    "conversation_type": conversation_type,
                 },
             )
         except Exception as e:
-            logger.error(f"Error publishing DingTalk message: {e}")
+            logger.error("Error publishing DingTalk message: {}", e)
 
     async def _on_event(self, event_type: str, data: dict) -> None:
         """Handle incoming event (called by NanobotEventHandler).
 
         Args:
             event_type: Type of event (member_join, member_leave, etc.)
-            data: Event data
+             Event data
         """
         try:
-            logger.info(f"DingTalk event: {event_type}, data: {data}")
+            logger.info(f"DingTalk event: {event_type},  {data}")
 
             if event_type == "member_join":
                 # Get new member info and send welcome message
@@ -479,22 +722,19 @@ class DingTalkChannel(BaseChannel):
             logger.error(f"Error handling DingTalk event: {e}")
 
     async def get_group_members(self, open_conversation_id: str) -> list[dict]:
-        """Get list of members in a group - 机器人专用版本.
-        
+        """Get list of members in a group.
+
         Args:
             open_conversation_id: The openConversationId of the group
-            
+
         Returns:
             List of member info dicts
         """
-        # 机器人应用使用不同的API
         token = await self._get_access_token()
         if not token or not self._http:
             return []
 
-        # 使用机器人专用API
         url = "https://api.dingtalk.com/v1.0/robot/groupMembers/query"
-        
         headers = {
             "x-acs-dingtalk-access-token": token,
             "Content-Type": "application/json"
@@ -506,14 +746,13 @@ class DingTalkChannel(BaseChannel):
                 "maxResults": 100,
                 "nextToken": "0"
             }
-            
+
             resp = await self._http.post(url, json=data, headers=headers)
             if resp.status_code != 200:
                 logger.warning(f"Failed to get group members: {resp.text}")
                 return []
 
             result = resp.json()
-            # 机器人API响应格式
             if result.get("success") and result.get("result"):
                 members = result["result"].get("list", [])
                 member_list = []
@@ -523,7 +762,7 @@ class DingTalkChannel(BaseChannel):
                         "name": member.get("name", member.get("userid", ""))
                     }
                     member_list.append(member_info)
-                
+
                 logger.info(f"Got {len(member_list)} members from group {open_conversation_id}")
                 return member_list
             else:
@@ -569,3 +808,50 @@ class DingTalkChannel(BaseChannel):
         except Exception as e:
             logger.error(f"Error sending group message: {e}")
             return False
+
+    async def _download_dingtalk_file(
+        self,
+        download_code: str,
+        filename: str,
+        sender_id: str,
+    ) -> str | None:
+        """Download a DingTalk file to the media directory, return local path."""
+        from nanobot.config.paths import get_media_dir
+
+        try:
+            token = await self._get_access_token()
+            if not token or not self._http:
+                logger.error("DingTalk file download: no token or http client")
+                return None
+
+            # Step 1: Exchange downloadCode for a temporary download URL
+            api_url = "https://api.dingtalk.com/v1.0/robot/messageFiles/download"
+            headers = {"x-acs-dingtalk-access-token": token, "Content-Type": "application/json"}
+            payload = {"downloadCode": download_code, "robotCode": self.config.client_id}
+            resp = await self._http.post(api_url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                logger.error("DingTalk get download URL failed: status={}, body={}", resp.status_code, resp.text)
+                return None
+
+            result = resp.json()
+            download_url = result.get("downloadUrl")
+            if not download_url:
+                logger.error("DingTalk download URL not found in response: {}", result)
+                return None
+
+            # Step 2: Download the file content
+            file_resp = await self._http.get(download_url, follow_redirects=True)
+            if file_resp.status_code != 200:
+                logger.error("DingTalk file download failed: status={}", file_resp.status_code)
+                return None
+
+            # Save to media directory (accessible under workspace)
+            download_dir = get_media_dir("dingtalk") / sender_id
+            download_dir.mkdir(parents=True, exist_ok=True)
+            file_path = download_dir / filename
+            await asyncio.to_thread(file_path.write_bytes, file_resp.content)
+            logger.info("DingTalk file saved: {}", file_path)
+            return str(file_path)
+        except Exception as e:
+            logger.error("DingTalk file download error: {}", e)
+            return None
